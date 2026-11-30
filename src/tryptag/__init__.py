@@ -6,17 +6,21 @@ from .datasource import (
     InvalidTerminusError,
     FieldNotFoundError,
     CellNotFoundError,
+    NoCellsFoundError,
 )
+from .selection import RankedCell
 
 __all__ = [
     "TrypTag",
     "FieldImage",
     "CellImage",
     "CellLine",
+    "RankedCell",
     "GeneNotFoundError",
     "InvalidTerminusError",
     "FieldNotFoundError",
     "CellNotFoundError",
+    "NoCellsFoundError",
 ]
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)

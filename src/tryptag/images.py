@@ -2,10 +2,14 @@ from __future__ import annotations
 import io
 import itertools
 import logging
-from typing import Literal, NamedTuple
+import math
+import os
+import pathlib
+from typing import Any, Literal, NamedTuple
 import weakref
 
 import numpy
+import scipy.ndimage  # type: ignore[import-untyped]
 import skimage
 from PIL import Image
 import tifffile
@@ -14,6 +18,32 @@ from .cache import FileTypes
 from .datasource import Field, Cell, CellLine, DataSource
 
 logger = logging.getLogger("tryptag.images")
+
+ChannelSelection = Literal["composite", "phase", "mng", "dna"]
+ContrastMode = Literal["auto", "field", "minmax"]
+
+VALID_CHANNELS: tuple[str, ...] = ("composite", "phase", "mng", "dna")
+VALID_CONTRAST_MODES: tuple[str, ...] = ("auto", "field", "minmax")
+
+
+def _normalize_channels(channels: str) -> ChannelSelection:
+    norm = str(channels).strip().lower()
+    if norm not in VALID_CHANNELS:
+        raise ValueError(
+            f"Invalid channels {channels!r}; expected one of "
+            f"{', '.join(repr(c) for c in VALID_CHANNELS)}."
+        )
+    return norm  # type: ignore[return-value]
+
+
+def _normalize_contrast(contrast: str) -> ContrastMode:
+    norm = str(contrast).strip().lower()
+    if norm not in VALID_CONTRAST_MODES:
+        raise ValueError(
+            f"Invalid contrast mode {contrast!r}; expected one of "
+            f"{', '.join(repr(c) for c in VALID_CONTRAST_MODES)}."
+        )
+    return norm  # type: ignore[return-value]
 
 
 def _scale_to_uint8(
@@ -48,8 +78,54 @@ def autocontrast(image: numpy.ndarray) -> numpy.ndarray:
     return _scale_to_uint8(arr, cmin, cmax)
 
 
-def _channel_to_png_bytes(channel: numpy.ndarray):
-    image = Image.fromarray(channel)
+def _robust_bg_stats(
+    channel: numpy.ndarray,
+    cell_mask: numpy.ndarray | None = None,
+) -> tuple[float, float]:
+    """Compute robust background ``(median, sigma)`` from non-cell pixels.
+
+    Uses ``1.4826 * MAD`` for ``sigma``. Subsamples large 2D fields by stride 2
+    for speed while retaining >10^6 background samples on full fields.
+    """
+    arr = numpy.asarray(channel, dtype=numpy.float64)
+    if arr.size == 0:
+        return (0.0, 0.0)
+    if arr.size > 65536 and arr.ndim == 2:
+        sub = arr[::2, ::2]
+        mask_sub = cell_mask[::2, ::2] if cell_mask is not None else None
+    else:
+        sub = arr
+        mask_sub = cell_mask
+
+    if mask_sub is not None:
+        bg = sub[mask_sub == 0]
+        if bg.size == 0:
+            bg = sub.ravel()
+    else:
+        bg = sub.ravel()
+
+    med = float(numpy.median(bg))
+    mad = float(numpy.median(numpy.abs(bg - med)))
+    sigma = 1.4826 * mad
+    return (med, sigma)
+
+
+def _dilate_binary_mask(mask: numpy.ndarray, radius: int) -> numpy.ndarray:
+    """Dilate a 2D boolean mask by ``radius`` pixels using a circular structuring element."""
+    binary = numpy.asarray(mask, dtype=bool)
+    if radius <= 0 or not numpy.any(binary):
+        return binary.copy()
+    yy, xx = numpy.ogrid[-radius : radius + 1, -radius : radius + 1]
+    struct_el = (yy * yy + xx * xx) <= (radius * radius)
+    return numpy.asarray(
+        scipy.ndimage.binary_dilation(binary, structure=struct_el),
+        dtype=bool,
+    )
+
+
+def _channel_to_png_bytes(channel: numpy.ndarray) -> bytes:
+    arr = numpy.ascontiguousarray(channel, dtype=numpy.uint8)
+    image = Image.fromarray(arr)
     bytes_obj = io.BytesIO()
     with bytes_obj:
         image.save(bytes_obj, format="PNG")
@@ -86,12 +162,15 @@ class CellImage():
     def __init__(
         self,
         cell: Cell,
-        rotated: bool,
+        rotated: bool = False,
         width: int = 323,
         fill_centre: tuple[int, int] | None = None,
-        crop_centre: tuple[int, int] | None = None,
+        crop_centre: tuple[float, float] | None = None,
         angle: float | None = None,
-        custom_field_image: FieldImage | None = None
+        custom_field_image: FieldImage | None = None,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
     ):
         """
         Initialise a CellImage object.
@@ -99,7 +178,8 @@ class CellImage():
         :param cell: the Cell metadata object
         :param rotated: bool, whether the `CellImage` should be rotated such
             that the cell is displayed in the canonical way.
-        :param width: int, width the image should be cropped to
+        :param width: int, if positive, width the image should be cropped to;
+            if negative, padding around `phase_mask` in pixels.
         :param fill_centre: xy coordinate of the flood fill centre for the
             mask. This needs to be within the cell.
         :param crop_centre: xy coordinate of the centre of the resulting image
@@ -107,10 +187,28 @@ class CellImage():
         :param custom_field_image: `FieldImage` or None, if given, the raw
             image data is taken from this `FieldImage` rather than loaded from
             the `Field`. Allows pre-processing of the images.
+        :param height: Optional fixed crop height in pixels when ``width > 0``.
+            Defaults to ``round(width / 2)`` when ``rotated=True`` (e.g. 162 for
+            ``width=323``) and ``width`` when ``rotated=False``.
+        :param channels: Display channel selection (``"composite"``, ``"phase"``,
+            ``"mng"``, or ``"dna"``).
+        :param contrast: Contrast scaling mode (``"auto"``, ``"field"``, or
+            ``"minmax"``).
         """
         logger.debug(f"Creating cell image for {cell}.")
 
-        self.rotated = rotated
+        if width == 0:
+            raise ValueError(
+                "`width` must be a nonzero integer, positive for fixed image "
+                "width in pixels, negative for padding around phase_mask in "
+                "pixels."
+            )
+        if height is not None and height <= 0:
+            raise ValueError("`height` must be a positive integer when specified.")
+
+        self.rotated = bool(rotated) if width > 0 else False
+        self.channels: ChannelSelection = _normalize_channels(channels)
+        self.contrast: ContrastMode = _normalize_contrast(contrast)
 
         field_image = FieldImage.from_field(
             cell.field,
@@ -121,19 +219,40 @@ class CellImage():
         # and subsequent CellImages from the same FieldImage can use
         # a cached version.
         self.field_image = field_image
+        self._phase_contrast = field_image.phase_contrast
+        self._mng_contrast = field_image.mng_contrast
+        self._dna_contrast = field_image.dna_contrast
+        self._bg_stats = field_image.background_stats()
 
         self.cell = cell
         if fill_centre is None:
             fill_centre = cell.wand
         if crop_centre is None:
-            crop_centre = (int(cell.centre[0]), int(cell.centre[1]))
+            crop_centre = (float(cell.centre[0]), float(cell.centre[1]))
         if angle is None:
             angle = cell.angle
 
-        # define image crop function
-        def _skimage_crop(image, x, y, w, h):
-            return image[int(y):int(y + h), int(x):int(x + w)]
+        self.crop_centre: tuple[float, float] = (
+            float(crop_centre[0]),
+            float(crop_centre[1]),
+        )
+        self.angle: float = float(angle)
 
+        # define image crop function (x=col, y=row)
+        def _skimage_crop(
+            image: numpy.ndarray,
+            x: float,
+            y: float,
+            w: float,
+            h: float,
+        ) -> numpy.ndarray:
+            x0 = int(round(x))
+            y0 = int(round(y))
+            wi = int(round(w))
+            hi = int(round(h))
+            return image[y0 : y0 + hi, x0 : x0 + wi]
+
+        assert field_image.phase_mask is not None
         phase_mask = field_image.phase_mask.copy()
         # process phase threshold image to split cell of interest from
         # neighbouring cells, nb. xy swapped in skimage arrays
@@ -160,28 +279,37 @@ class CellImage():
             field_image.iter_images(copy=True),
             [
                 ("phase_mask", phase_mask),  # Overwrite the original phase mask
-                ("phase_mask_othercells", phase_mask_othercells)
-            ]
+                ("phase_mask_othercells", phase_mask_othercells),
+            ],
         )
         # crop (and potentially rotate) to get cell image
         cell_channels: dict[str, numpy.ndarray] = {}
         if width < 0:
             # padding mode
             label_image = skimage.measure.label(phase_mask)
-            (ymin, xmin, ymax, xmax) = skimage.measure.regionprops(
-                label_image)[0]["bbox"]
+            props = skimage.measure.regionprops(label_image)
+            if props:
+                ymin, xmin, ymax, xmax = props[0]["bbox"]
+            else:
+                fallback_cy = int(round(self.crop_centre[1]))
+                fallback_cx = int(round(self.crop_centre[0]))
+                ymin, xmin, ymax, xmax = (
+                    fallback_cy,
+                    fallback_cx,
+                    fallback_cy + 1,
+                    fallback_cx + 1,
+                )
+            padding = -int(width)
             # do actual cropping
             for ch_name, channel in channels_iterator:
-                # negative width is padding
-                padding = -width
-                # if crop outside of image bounds, then first increase canvas
-                # size
+                if channel is None:
+                    continue
                 offs = 0
                 if (
-                    ymin - padding < 0 or
-                    xmin - padding < 0 or
-                    ymax + padding > channel.shape[0] or
-                    xmax + padding > channel.shape[1]
+                    ymin - padding < 0
+                    or xmin - padding < 0
+                    or ymax + padding > channel.shape[0]
+                    or xmax + padding > channel.shape[1]
                 ):
                     pad_mode: Literal["constant", "median"] = (
                         "constant" if "mask" in ch_name else "median"
@@ -189,87 +317,264 @@ class CellImage():
                     channel = numpy.pad(
                         channel,
                         ((padding, padding), (padding, padding)),
-                        mode=pad_mode
+                        mode=pad_mode,
                     )
                     offs = padding
-                # crop
-                cell_channels[ch_name] = (
-                    channel[ymin - padding + offs:ymax + padding + offs,
-                            xmin - padding + offs:xmax + padding + offs])
-        elif width > 0:
+                cell_channels[ch_name] = channel[
+                    ymin - padding + offs : ymax + padding + offs,
+                    xmin - padding + offs : xmax + padding + offs,
+                ].copy()
+        else:
             # fixed width mode
-            if rotated:
-                width_inter = width * 1.5  # greater than width * 2**0.5
-                height = round(width / 2)
+            out_w = int(width)
+            if height is not None:
+                out_h = int(height)
+            elif self.rotated:
+                out_h = int(round(width / 2))
             else:
-                width_inter = width
-            # do actual cropping
-            for ch_name, channel in channels_iterator:
-                # if crop outside of image bounds, then first increase canvas
-                # size
-                offs = 0
-                half_width_inter = round(width_inter / 2)
-                if (
-                    crop_centre[0] - half_width_inter < 0 or
-                    crop_centre[1] - half_width_inter < 0 or
-                    crop_centre[0] + half_width_inter > channel.shape[1] or
-                    crop_centre[1] + half_width_inter > channel.shape[0]
-                ):
-                    pad_mode_sq: Literal["constant", "median"] = (
-                        "constant" if "mask" in ch_name else "median"
-                    )
-                    channel = numpy.pad(
+                out_h = out_w
+
+            cx, cy = self.crop_centre
+            if self.rotated:
+                width_inter = int(math.ceil(math.hypot(out_w, out_h))) + 4
+                width_inter += width_inter % 2
+                half_w_inter = width_inter // 2
+
+                for ch_name, channel in channels_iterator:
+                    if channel is None:
+                        continue
+                    h_ch, w_ch = channel.shape[:2]
+                    x_start_raw = int(round(cx - half_w_inter))
+                    y_start_raw = int(round(cy - half_w_inter))
+                    pad_top = max(0, -y_start_raw)
+                    pad_bottom = max(0, (y_start_raw + width_inter) - h_ch)
+                    pad_left = max(0, -x_start_raw)
+                    pad_right = max(0, (x_start_raw + width_inter) - w_ch)
+
+                    if pad_top or pad_bottom or pad_left or pad_right:
+                        pad_mode_sq: Literal["constant", "median"] = (
+                            "constant" if "mask" in ch_name else "median"
+                        )
+                        channel = numpy.pad(
+                            channel,
+                            ((pad_top, pad_bottom), (pad_left, pad_right)),
+                            mode=pad_mode_sq,
+                        )
+
+                    sq = _skimage_crop(
                         channel,
-                        (
-                            (half_width_inter, half_width_inter),
-                            (half_width_inter, half_width_inter)
-                        ),
-                        mode=pad_mode_sq
-                    )
-                    offs = half_width_inter
-                # square crop
-                channel = _skimage_crop(
-                    channel,
-                    crop_centre[0] + offs - half_width_inter,
-                    crop_centre[1] + offs - half_width_inter,
-                    width_inter,
-                    width_inter
-                )
-                if rotated:
-                    # if rotating, rotate then crop to final dimensions
-                    # have have to force data type and use preserve_range=True
-                    # to prevent rotate from mangling the data
-                    channel_dtype = channel.dtype
-                    channel = skimage.transform.rotate(
-                        channel,
-                        -angle,
-                        preserve_range=True
+                        x_start_raw + pad_left,
+                        y_start_raw + pad_top,
+                        width_inter,
+                        width_inter,
+                    ).copy()
+
+                    # Force data type and preserve_range=True to prevent rotate
+                    # from rescaling channel intensities.
+                    channel_dtype = sq.dtype
+                    rot = skimage.transform.rotate(
+                        sq,
+                        -self.angle,
+                        preserve_range=True,
                     ).astype(channel_dtype)
                     if "mask" in ch_name:
-                        channel = numpy.where(
-                            channel >= 128, 255, 0
-                        ).astype(numpy.uint8)
-                    channel = _skimage_crop(
+                        rot = numpy.where(rot >= 128, 255, 0).astype(numpy.uint8)
+                    cell_channels[ch_name] = _skimage_crop(
+                        rot,
+                        half_w_inter - out_w / 2.0,
+                        half_w_inter - out_h / 2.0,
+                        out_w,
+                        out_h,
+                    ).copy()
+            else:
+                for ch_name, channel in channels_iterator:
+                    if channel is None:
+                        continue
+                    h_ch, w_ch = channel.shape[:2]
+                    x_start_raw = int(round(cx - out_w / 2.0))
+                    y_start_raw = int(round(cy - out_h / 2.0))
+                    pad_top = max(0, -y_start_raw)
+                    pad_bottom = max(0, (y_start_raw + out_h) - h_ch)
+                    pad_left = max(0, -x_start_raw)
+                    pad_right = max(0, (x_start_raw + out_w) - w_ch)
+
+                    if pad_top or pad_bottom or pad_left or pad_right:
+                        pad_mode_rect: Literal["constant", "median"] = (
+                            "constant" if "mask" in ch_name else "median"
+                        )
+                        channel = numpy.pad(
+                            channel,
+                            ((pad_top, pad_bottom), (pad_left, pad_right)),
+                            mode=pad_mode_rect,
+                        )
+
+                    cell_channels[ch_name] = _skimage_crop(
                         channel,
-                        half_width_inter - width / 2,
-                        half_width_inter - height / 2,
-                        width,
-                        height
-                    )
-                cell_channels[ch_name] = channel
-        else:
-            raise ValueError(
-                "`width` must be a nonzero integer, positive for fixed image "
-                "width in pixels, negative for padding around phase_mask in "
-                "pixels.")
+                        x_start_raw + pad_left,
+                        y_start_raw + pad_top,
+                        out_w,
+                        out_h,
+                    ).copy()
+
         # downstream analysis (including tryptools) allowed to assume cell
         # mask does not touch image edge, therefore set border pixels to 0
         # (may clip large cells)
-        cell_channels["phase_mask"][:, [0, -1]] = 0
-        cell_channels["phase_mask"][[0, -1], :] = 0
+        if (
+            cell_channels["phase_mask"].shape[0] >= 2
+            and cell_channels["phase_mask"].shape[1] >= 2
+        ):
+            cell_channels["phase_mask"][:, [0, -1]] = 0
+            cell_channels["phase_mask"][[0, -1], :] = 0
 
-        for channel, image in cell_channels.items():
-            setattr(self, channel, image.view(Channel))
+        for channel_name, image in cell_channels.items():
+            setattr(self, channel_name, image.view(Channel))
+
+    def _scale_phase(self, contrast: ContrastMode) -> numpy.ndarray:
+        assert self.phase is not None
+        if contrast == "minmax":
+            return autocontrast(self.phase)
+        if contrast == "field" and self._phase_contrast is not None:
+            return _scale_to_uint8(
+                self.phase,
+                self._phase_contrast.minimum,
+                self._phase_contrast.maximum,
+            )
+        arr = numpy.asarray(self.phase, dtype=numpy.float64)
+        if arr.size == 0:
+            return numpy.zeros(arr.shape, dtype=numpy.uint8)
+        flat = arr.ravel()
+        if flat.size >= 10:
+            lo = float(numpy.partition(flat, 2)[2])
+            hi = float(numpy.partition(flat, flat.size - 3)[flat.size - 3])
+        else:
+            lo = float(flat.min())
+            hi = float(flat.max())
+        if self._phase_contrast is not None:
+            lo = min(lo, self._phase_contrast.minimum)
+        if hi <= lo:
+            return autocontrast(arr)
+        return _scale_to_uint8(arr, lo, hi)
+
+    def _scale_fluorescence(
+        self,
+        channel_name: Literal["mng", "dna"],
+        contrast: ContrastMode,
+    ) -> numpy.ndarray:
+        raw = self.mng if channel_name == "mng" else self.dna
+        assert raw is not None
+        if contrast == "minmax":
+            return autocontrast(raw)
+
+        field_range = (
+            self._mng_contrast if channel_name == "mng" else self._dna_contrast
+        )
+        if contrast == "field" and field_range is not None:
+            return _scale_to_uint8(raw, field_range.minimum, field_range.maximum)
+
+        arr = numpy.asarray(raw, dtype=numpy.float64)
+        if arr.size == 0:
+            return numpy.zeros(arr.shape, dtype=numpy.uint8)
+
+        bg_med, bg_sigma = self._bg_stats.get(
+            channel_name,
+            (float(numpy.median(arr)), 0.0),
+        )
+        # Set black point ~2 sigma above background median to suppress camera
+        # noise speckle while preserving genuine fluorescence signal.
+        vmin = bg_med + (2.0 * bg_sigma if bg_sigma > 0.0 else 0.0)
+
+        target = (
+            numpy.asarray(self.phase_mask) > 0
+            if self.phase_mask is not None
+            else numpy.zeros(arr.shape, dtype=bool)
+        )
+        other = (
+            numpy.asarray(self.phase_mask_othercells) > 0
+            if self.phase_mask_othercells is not None
+            else numpy.zeros(arr.shape, dtype=bool)
+        )
+        if numpy.any(target):
+            region = _dilate_binary_mask(target, radius=10) & (~other)
+            if not numpy.any(region):
+                region = target
+            vals = arr[region]
+        else:
+            vals = arr.ravel()
+
+        if vals.size >= 10:
+            target_hi = float(numpy.partition(vals, vals.size - 3)[vals.size - 3])
+        elif vals.size > 0:
+            target_hi = float(vals.max())
+        else:
+            target_hi = vmin
+
+        # Noise-floor guard prevents faint/unexpressed lines from blowing up camera noise
+        noise_floor = 12.0 * bg_sigma if bg_sigma > 0.0 else 0.0
+        vmax = max(target_hi, vmin + noise_floor)
+        if vmax <= vmin:
+            return numpy.zeros(arr.shape, dtype=numpy.uint8)
+        return _scale_to_uint8(arr, vmin, vmax)
+
+    def render_array(
+        self,
+        channels: ChannelSelection | None = None,
+        contrast: ContrastMode | None = None,
+    ) -> numpy.ndarray:
+        """Render the cell image to a ``uint8`` NumPy array (2D greyscale or 3D RGB)."""
+        ch = _normalize_channels(channels) if channels is not None else self.channels
+        cm = _normalize_contrast(contrast) if contrast is not None else self.contrast
+
+        if ch == "phase":
+            return self._scale_phase(cm)
+        if ch == "mng":
+            return self._scale_fluorescence("mng", cm)
+        if ch == "dna":
+            return self._scale_fluorescence("dna", cm)
+
+        # Composite: Phase (grey) + mNG (green) + DNA (magenta).
+        # Under "auto" contrast, attenuate phase slightly (0.75x) so additive
+        # fluorescence keeps headroom instead of clipping to white.
+        phase = self._scale_phase(cm)
+        if cm == "auto":
+            phase = numpy.round(phase.astype(numpy.float64) * 0.75).astype(numpy.uint8)
+        mng = self._scale_fluorescence("mng", cm)
+        dna = self._scale_fluorescence("dna", cm)
+
+        output = numpy.empty(
+            (phase.shape[0], phase.shape[1], 3),
+            dtype=numpy.uint16,
+        )
+        output[:, :, :] = phase[:, :, numpy.newaxis]
+        output[:, :, 1] += mng
+        output[:, :, [0, 2]] += dna[:, :, numpy.newaxis]
+        return numpy.clip(output, 0, 255).astype(numpy.uint8)
+
+    def to_pil(
+        self,
+        channels: ChannelSelection | None = None,
+        contrast: ContrastMode | None = None,
+    ) -> Image.Image:
+        """Render this ``CellImage`` as a ``PIL.Image.Image`` (greyscale ``'L'`` or ``'RGB'``)."""
+        arr = numpy.ascontiguousarray(
+            self.render_array(channels=channels, contrast=contrast),
+            dtype=numpy.uint8,
+        )
+        return Image.fromarray(arr)
+
+    def save(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+        channels: ChannelSelection | None = None,
+        contrast: ContrastMode | None = None,
+        **save_kwargs: Any,
+    ) -> pathlib.Path:
+        """Save this ``CellImage`` to ``path`` via Pillow in any supported format (PNG, TIFF, etc.)."""
+        out_path = pathlib.Path(path)
+        img = self.to_pil(channels=channels, contrast=contrast)
+        img.save(out_path, format=format, **save_kwargs)
+        return out_path
 
     def __repr__(self):
         string = "\n".join([str(x) for x in [
@@ -285,7 +590,8 @@ class CellImage():
         string += "\n" + " ".join([str(x) for x in [
             "field_index =", self.cell.field.index,
             "cell_index =", self.cell.index,
-            "rotated =", self.rotated]])
+            "rotated =", self.rotated,
+            "channels =", self.channels]])
         return string
 
     def __str__(self):
@@ -298,19 +604,9 @@ class CellImage():
             "rotated =", self.rotated]])
         return string
 
-    def _repr_png_(self):
-        phase = autocontrast(self.phase)
-        mng = autocontrast(self.mng)
-        dna = autocontrast(self.dna)
-
-        output = numpy.empty(
-            (phase.shape[0], phase.shape[1], 3), dtype=numpy.uint16)
-        output[:, :, :] = phase[:, :, numpy.newaxis]
-        output[:, :, 1] += mng
-        output[:, :, [0, 2]] += dna[:, :, numpy.newaxis]
-        output = numpy.clip(output, 0, 255).astype(numpy.uint8)
-
-        return _channel_to_png_bytes(output)
+    def _repr_png_(self) -> bytes:
+        rendered = self.render_array()
+        return _channel_to_png_bytes(rendered)
 
 
 class ContrastRange(NamedTuple):
@@ -344,6 +640,7 @@ class FieldImage():
     field: Field | None = None
     _field_index: int | None = None
     custom_field_image: FieldImage | None = None
+    _bg_stats: dict[str, tuple[float, float]] | None = None
 
     _CACHE: weakref.WeakValueDictionary[
         tuple[Field, FieldImage | None], FieldImage
@@ -385,10 +682,11 @@ class FieldImage():
             phase_mask.view(Channel) if phase_mask is not None else None)
         self.dna_mask = (
             dna_mask.view(Channel) if dna_mask is not None else None)
-        
+
         self.phase_contrast = phase_contrast
         self.mng_contrast = mng_contrast
         self.dna_contrast = dna_contrast
+        self._bg_stats = None
 
         if (cell_line is None) != (field_index is None):
             raise ValueError("need to specify both cell_line and field_index")
@@ -406,12 +704,24 @@ class FieldImage():
             return self.field.index
         return self._field_index
 
+    def background_stats(self) -> dict[str, tuple[float, float]]:
+        """Return cached robust background ``(median, sigma)`` for ``phase``, ``mng``, and ``dna``."""
+        if self._bg_stats is None:
+            stats: dict[str, tuple[float, float]] = {}
+            for name in ("phase", "mng", "dna"):
+                plane = getattr(self, name)
+                if plane is not None:
+                    stats[name] = _robust_bg_stats(plane, self.phase_mask)
+            self._bg_stats = stats
+        return self._bg_stats
+
     def update(self, other: FieldImage):
         """Update this FieldImage with non-None image planes in `other`."""
         for member in self.IMAGE_MEMBERS:
             other_img: numpy.ndarray | None = getattr(other, member)
             if other_img is not None:
                 setattr(self, member, other_img.copy().view(Channel))
+        self._bg_stats = None
 
     def iter_images(self, copy: bool = False):
         """Generator over image members. Yields a tuple (name, image) per
@@ -523,6 +833,7 @@ class FieldImage():
         self.phase_contrast = contrast["phase"]
         self.mng_contrast = contrast["mng"]
         self.dna_contrast = contrast["dna"]
+        self._bg_stats = None
 
         if custom_field_image is not None:
             self.update(custom_field_image)

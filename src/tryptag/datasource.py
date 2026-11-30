@@ -7,14 +7,18 @@ import os
 import pathlib
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from annotations import Ontology, OntologyAnnotationCollection, OntologyEntry
 
 from .cache import FILE_PATTERN, Cache, FileTypes
+
+if TYPE_CHECKING:
+    from .images import CellImage, ChannelSelection, ContrastMode, FieldImage
+    from .selection import RankedCell
 
 if sys.version_info >= (3, 11):
     from enum import StrEnum
@@ -57,6 +61,10 @@ class CellNotFoundError(KeyError):
     def __init__(self, index):
         super().__init__(f"No cell with index {index} found.")
         self.index = index
+
+
+class NoCellsFoundError(ValueError):
+    """Raised when a cell line was not generated, has no fields, or contains no usable cells."""
 
 
 class HeadersGene(StrEnum):
@@ -157,6 +165,34 @@ class Cell:
         elif key == "cell_index":
             return self.index
 
+    def open(
+        self,
+        width: int = 323,
+        rotate: bool = False,
+        fill_centre: tuple[int, int] | None = None,
+        crop_centre: tuple[float, float] | None = None,
+        angle: float | None = None,
+        custom_field_image: FieldImage | None = None,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+    ) -> CellImage:
+        """Open and return the cropped ``CellImage`` for this cell."""
+        from .images import CellImage
+
+        return CellImage(
+            self,
+            rotated=rotate,
+            width=width,
+            fill_centre=fill_centre,
+            crop_centre=crop_centre,
+            angle=angle,
+            custom_field_image=custom_field_image,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+        )
+
     def __str__(self):
         return f"Cell from {self.field}"
 
@@ -211,6 +247,18 @@ class Field:
         )
         return path.is_file()
 
+    def open(
+        self,
+        custom_field_image: FieldImage | None = None,
+    ) -> FieldImage:
+        """Open and return the ``FieldImage`` for this field of view."""
+        from .images import FieldImage
+
+        return FieldImage.from_field(
+            self,
+            custom_field_image=custom_field_image,
+        )
+
     def __hash__(self):
         return hash((self.cell_line, self.index))
 
@@ -220,14 +268,69 @@ class Field:
 
 class FieldCollection(Mapping):
     """Class holding a collection of Fields."""
-    def __init__(self, fields: list[Field]):
+    def __init__(
+        self,
+        fields: list[Field],
+        cell_line: CellLine | None = None,
+    ):
         """Initialise a field collection.
 
         :param fields: list of Fields
+        :param cell_line: optional owning `CellLine`
         """
+        self.cell_line: CellLine | None = (
+            cell_line if cell_line is not None else (fields[0].cell_line if fields else None)
+        )
         self._fields = {
             field.index: field for field in fields
         }
+
+    def iter_representative_cells(
+        self,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> Iterator[RankedCell]:
+        """Scan all fields and yield scored :class:`~tryptag.RankedCell` candidates best-first.
+
+        Call ``ranked_cell.open()`` to materialize each oriented :class:`~tryptag.CellImage`
+        on demand (e.g. when assembling a montage of the top ``N`` cells).
+        """
+        from .selection import iter_representative_cells as _iter_rep
+
+        return _iter_rep(
+            self,
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
+        )
+
+    def representative_cell_image(
+        self,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> CellImage:
+        """Select the top representative cell across all fields and return its oriented ``CellImage``."""
+        ranked_iter = self.iter_representative_cells(
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
+        )
+        best = next(ranked_iter)
+        return best.open()
 
     def __getitem__(self, index: int):
         try:
@@ -429,7 +532,45 @@ class CellLine:
                 Field(self, index, self.datasource)
                 for index in sorted(indices)
             ]
-        return FieldCollection(fields)
+        return FieldCollection(fields, cell_line=self)
+
+    def iter_representative_cells(
+        self,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> Iterator[RankedCell]:
+        """Scan all fields for this cell line and yield scored :class:`~tryptag.RankedCell` candidates."""
+        return self.fields.iter_representative_cells(
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
+        )
+
+    def representative_cell_image(
+        self,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> CellImage:
+        """Select a representative example cell across all fields and return its oriented ``CellImage``."""
+        return self.fields.representative_cell_image(
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
+        )
 
     def __getitem__(self, key):
         warnings.warn(
