@@ -348,6 +348,7 @@ class FieldImage():
     _CACHE: weakref.WeakValueDictionary[
         tuple[Field, FieldImage | None], FieldImage
     ] = weakref.WeakValueDictionary()
+    _last_field_image: FieldImage | None = None
 
     def __init__(
         self,
@@ -391,7 +392,7 @@ class FieldImage():
 
         if (cell_line is None) != (field_index is None):
             raise ValueError("need to specify both cell_line and field_index")
-        elif cell_line is not None:
+        elif cell_line is not None and field_index is not None:
             self.cell_line = cell_line
             self._field_index = field_index
 
@@ -454,26 +455,37 @@ class FieldImage():
             self.field.filename(FileTypes.IMAGE),
             return_file_object=False,
         )
-        tif = tifffile.TiffFile(img_path)
-        contrast: dict[str, ContrastRange | None]
-        try:
-            channel_contrast = tif.imagej_metadata["Ranges"]
-            contrast = {
-                "phase": ContrastRange(channel_contrast[0], channel_contrast[1]),
-                "mng": ContrastRange(channel_contrast[2], channel_contrast[3]),
-                "dna": ContrastRange(channel_contrast[4], channel_contrast[5]),
-            }
-        except:
-            contrast = {
-                "phase": None,
-                "mng": None,
-                "dna": None,
-            }
-        field_image = [
-            tif.asarray(0),
-            tif.asarray(1),
-            tif.asarray(2),
-        ]
+        contrast: dict[str, ContrastRange | None] = {
+            "phase": None,
+            "mng": None,
+            "dna": None,
+        }
+        with tifffile.TiffFile(img_path) as tif:
+            try:
+                ij_meta = tif.imagej_metadata or {}
+                channel_contrast = ij_meta["Ranges"]
+                contrast = {
+                    "phase": ContrastRange(
+                        float(channel_contrast[0]), float(channel_contrast[1])
+                    ),
+                    "mng": ContrastRange(
+                        float(channel_contrast[2]), float(channel_contrast[3])
+                    ),
+                    "dna": ContrastRange(
+                        float(channel_contrast[4]), float(channel_contrast[5])
+                    ),
+                }
+            except Exception:
+                pass
+            if len(tif.pages) >= 3:
+                field_image = [
+                    tif.asarray(0),
+                    tif.asarray(1),
+                    tif.asarray(2),
+                ]
+            else:
+                arr = tif.asarray()
+                field_image = [arr[0], arr[1], arr[2]]
         return field_image, contrast
 
     def _open_thresholded(
