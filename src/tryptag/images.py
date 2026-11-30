@@ -16,21 +16,36 @@ from .datasource import Field, Cell, CellLine, DataSource
 logger = logging.getLogger("tryptag.images")
 
 
-def autocontrast(image: numpy.ndarray) -> numpy.ndarray[numpy.uint8]:
+def _scale_to_uint8(
+    image: numpy.ndarray,
+    cmin: float,
+    cmax: float,
+) -> numpy.ndarray:
+    """Scale ``image`` linearly from ``[cmin, cmax]`` to ``uint8`` ``[0, 255]``."""
+    arr = numpy.asarray(image, dtype=numpy.float64)
+    if arr.size == 0 or cmax <= cmin:
+        return numpy.zeros(arr.shape, dtype=numpy.uint8)
+    scaled = 255.0 * ((arr - cmin) / (cmax - cmin))
+    return numpy.clip(numpy.round(scaled), 0, 255).astype(numpy.uint8)
+
+
+def autocontrast(image: numpy.ndarray) -> numpy.ndarray:
     """
     Quick and dirty autocontrast.
 
-    This function takes the given `image`, scales it such that the minumum
+    This function takes the given `image`, scales it such that the minimum
     value becomes zero and the maximum value becomes 255 and returns a uint8
-    image.
+    image. Safely handles empty or uniform arrays.
 
     :param image: numpy.ndarray, input image
     :returns: numpy.ndarray type uint8
     """
-    cmin = image.min()
-    cmax = image.max()
-    return (
-        (255 * ((image - cmin) / (cmax - cmin))).round(0).astype(numpy.uint8))
+    arr = numpy.asarray(image, dtype=numpy.float64)
+    if arr.size == 0:
+        return numpy.zeros(arr.shape, dtype=numpy.uint8)
+    cmin = float(arr.min())
+    cmax = float(arr.max())
+    return _scale_to_uint8(arr, cmin, cmax)
 
 
 def _channel_to_png_bytes(channel: numpy.ndarray):
