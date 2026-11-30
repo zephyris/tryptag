@@ -57,7 +57,7 @@ class CellImage():
         "mng",
         "dna",
         "phase_mask",
-        "phase_mask_othercells"
+        "phase_mask_othercells",
         "dna_mask",
     ]
 
