@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal
 
 from annotations import Ontology, OntologyAnnotationCollection, OntologyEntry
 
@@ -22,6 +22,17 @@ else:
     from backports.strenum import StrEnum
 
 logger = logging.getLogger("tryptag.datasource")
+
+
+def _parse_optional_bool(value: Any) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "t", "yes", "1"):
+        return True
+    if text in ("false", "f", "no", "0"):
+        return False
+    return None
 
 
 class GeneNotFoundError(KeyError):
@@ -358,12 +369,15 @@ class CellLine:
             ontology,
         )
         if HeadersCellLine.FAINTER_THAN_PARENTAL in data:
-            self.fainter_than_parental = data[
-                HeadersCellLine.FAINTER_THAN_PARENTAL]
+            self.fainter_than_parental = _parse_optional_bool(
+                data[HeadersCellLine.FAINTER_THAN_PARENTAL]
+            )
         else:
             self.fainter_than_parental = None
         if HeadersCellLine.CLASSIFIED_FAINT in data:
-            self.classified_faint = data[HeadersCellLine.CLASSIFIED_FAINT]
+            self.classified_faint = _parse_optional_bool(
+                data[HeadersCellLine.CLASSIFIED_FAINT]
+            )
         else:
             self.classified_faint = None
         self.datasource = datasource
