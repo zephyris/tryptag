@@ -1,13 +1,15 @@
 from __future__ import annotations
+from collections.abc import Iterator
 import logging
-from typing import Callable, Literal
+from typing import Callable, Literal, overload
 import warnings
 
 from .bia import BioimageArchive
 from .cache import Cache
 from .datasource import CellLine, CellLineStatus, DataSource
 from .processing import WorkList
-from .images import FieldImage, CellImage
+from .images import CellImage, ChannelSelection, ContrastMode, FieldImage
+from .selection import RankedCell
 
 logger = logging.getLogger("tryptag")
 
@@ -285,35 +287,41 @@ class TrypTag:
         width: int = 323,
         rotate: bool = False,
         fill_centre: tuple[int, int] | None = None,
-        crop_centre: tuple[int, int] | None = None,
+        crop_centre: tuple[float, float] | None = None,
         angle: float | None = None,
         custom_field_image: FieldImage | None = None,
-    ):
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+    ) -> CellImage:
         """
         Opens a cell from a `gene_id`, `terminus`, `field_index` and
-        `cell_index`. Use `open_cell_custom` if you would like to inject
-        custom images, coordinates and/or angle.
+        `cell_index`.
 
-        :param cell line: `CellLine` object containing `life_stage`, `gene_id`
-            and `terminus`.
+        :param cell_line: `CellLine` object containing `gene_id` and `terminus`.
         :param field_index: Index of the field of view. If not set, then `0`.
         :param cell_index: Index of the cell in the field of view. If not set,
             then `0`.
         :param width: If positive, width of cropped cell image (may clip very
             large cells). If negative, padding for crop around the
             `phase_mask`. Default, `323`.
+        :param rotate: Whether or not to rotate the cell. Default `False`. Set
+            to `False` if `width < 0` (padded crop mode).
         :param fill_centre: `(x, y)` tuple of a pixel which is in the target
             cell object (pixel value 255) in pth image.
         :param crop_centre: `(x, y)` tuple around which to crop, otherwise
-            crop around `fill_centre`.
-        :param rotate: Whether or not to rotate the cell. Default `False`. Set
-            to `False` if `width < 0` (padded crop mode).
+            crop around `cell.centre`.
         :param angle: Angle in degrees to rotate cell clockwise. If not set or
             `None`, tryptag default.
         :param custom_field_image: `FieldImage` object containing custom field
             images to use. Images can be skimage image or `None`. Entries of
             None will use tryptag default. If not set or `None`, then use all
             tryptag defaults.
+        :param height: Optional fixed crop height in pixels when `width > 0`.
+        :param channels: Display channel selection (`"composite"`, `"phase"`,
+            `"mng"`, or `"dna"`).
+        :param contrast: Contrast scaling mode (`"auto"`, `"field"`, or
+            `"minmax"`).
         :return: CellImage object, containing the image channels as attributes
             `phase`, `mng`, `dna`, and the thresholds `phase_mask`, `dna_mask`
             and `phase_mask_othercells`.
@@ -334,6 +342,134 @@ class TrypTag:
             crop_centre=crop_centre,
             angle=angle,
             custom_field_image=custom_field_image,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+        )
+
+    def _resolve_cell_line(
+        self,
+        cell_line: CellLine | str,
+        terminus: str | None = None,
+    ) -> CellLine:
+        if isinstance(cell_line, CellLine):
+            if terminus is not None:
+                raise TypeError(
+                    "Cannot specify `terminus` when passing a `CellLine` instance. "
+                    "Pass `width`, `height`, `channels`, etc. as keyword arguments."
+                )
+            if not cell_line.initialised:
+                return self.gene_list[cell_line.gene_id][cell_line.terminus]
+            return cell_line
+        if terminus is None:
+            raise ValueError(
+                "Must specify `terminus` ('N' or 'C') when passing a gene ID string."
+            )
+        return self.gene_list[cell_line][terminus]
+
+    @overload
+    def iter_representative_cells(
+        self,
+        cell_line: CellLine,
+        *,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> Iterator[RankedCell]: ...
+
+    @overload
+    def iter_representative_cells(
+        self,
+        cell_line: str,
+        terminus: str,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> Iterator[RankedCell]: ...
+
+    def iter_representative_cells(
+        self,
+        cell_line: CellLine | str,
+        terminus: str | None = None,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> Iterator[RankedCell]:
+        """Yield scored :class:`~tryptag.RankedCell` candidates for a cell line.
+
+        Accepts either a :class:`~tryptag.CellLine` instance or ``(gene_id, terminus)``.
+        """
+        resolved = self._resolve_cell_line(cell_line, terminus=terminus)
+        return resolved.iter_representative_cells(
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
+        )
+
+    @overload
+    def representative_cell_image(
+        self,
+        cell_line: CellLine,
+        *,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> CellImage: ...
+
+    @overload
+    def representative_cell_image(
+        self,
+        cell_line: str,
+        terminus: str,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> CellImage: ...
+
+    def representative_cell_image(
+        self,
+        cell_line: CellLine | str,
+        terminus: str | None = None,
+        width: int = 323,
+        height: int | None = None,
+        channels: ChannelSelection = "composite",
+        contrast: ContrastMode = "auto",
+        kn_configuration: str | None = "auto",
+        require_kn_match: bool = False,
+    ) -> CellImage:
+        """Select and return a representative, canonically oriented :class:`~tryptag.CellImage`.
+
+        Accepts either a :class:`~tryptag.CellLine` instance or ``(gene_id, terminus)``.
+        Scans all fields of view for the requested cell line, selects an isolated,
+        in-bounds cell with strong mNG and DNA signal-to-background ratio, and orients
+        it horizontally (posterior kinetoplast left, anterior nucleus right).
+        """
+        resolved = self._resolve_cell_line(cell_line, terminus=terminus)
+        return resolved.representative_cell_image(
+            width=width,
+            height=height,
+            channels=channels,
+            contrast=contrast,
+            kn_configuration=kn_configuration,
+            require_kn_match=require_kn_match,
         )
 
     def open_cell_custom(self, *args, **kwargs):

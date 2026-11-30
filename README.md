@@ -125,6 +125,38 @@ Thresholded images:
 
 `CellImage` objects additionally contain `.phase_mask_othercells` which is a mask of every _other_ cell in the view.
 
+### Representative cells, rendering & export
+
+To automatically scan all fields of view for a cell line and select a well-isolated, high-SNR, canonically oriented example cell (horizontal with posterior kinetoplast on the left and anterior nucleus on the right), use `representative_cell_image()` or `iter_representative_cells()`:
+
+```python
+from itertools import islice
+from tryptag import CellLine, TrypTag
+
+tryptag = TrypTag()
+
+# High-level API accepts either (gene_id, terminus) or a CellLine
+rep_cell = tryptag.representative_cell_image("Tb927.9.8570", "N")
+rep_cell = tryptag.representative_cell_image(CellLine("Tb927.9.8570", "N"))
+rep_cell  # displays directly in Jupyter via _repr_png_() with background-aware auto contrast
+
+# Select a single channel ("phase", "mng", "dna", or "composite") and export via Pillow
+rep_mng = tryptag.representative_cell_image(
+    "Tb927.9.8570", "N", width=323, height=162, channels="mng", contrast="auto"
+)
+rep_cell.save("Tb927_9_8570_N.png")
+rep_mng.save("Tb927_9_8570_N_mng.tif")
+
+# Lazily iterate over ranked candidates (RankedCell) to build a montage or filter by K/N
+cell_line = tryptag.gene_list["Tb927.9.8570"].N
+top_montage = [
+    rc.open() for rc in islice(cell_line.iter_representative_cells(), 8)
+]
+cell_2k1n = cell_line.representative_cell_image(
+    kn_configuration="2K1N", require_kn_match=True
+)
+```
+
 ### Image analysis
 
 `tryptag` includes `tryptools` which provides some useful tools for image analysis of _Trypanosoma brucei_ cells. First import `TrypTag` and `tryptools` and set up `tryptag`.
