@@ -215,7 +215,7 @@ class CellImage():
                     channel_dtype = channel.dtype
                     channel = skimage.transform.rotate(
                         channel,
-                        -cell.angle,
+                        -angle,
                         preserve_range=True
                     ).astype(channel_dtype)
                     channel = _skimage_crop(
