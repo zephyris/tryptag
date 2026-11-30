@@ -2,7 +2,7 @@ from __future__ import annotations
 import io
 import itertools
 import logging
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 import weakref
 
 import numpy
@@ -139,14 +139,20 @@ class CellImage():
         # neighbouring cells, nb. xy swapped in skimage arrays
         # replace existing mask pixels with value 127
         phase_mask[phase_mask == 255] = 127
-        # flood fill cell of interest to 255
-        phase_mask = skimage.morphology.flood_fill(
-            phase_mask,
-            (fill_centre[1], fill_centre[0]),
-            255,
-        )
+        # flood fill cell of interest to 255 if seed lies on foreground
+        fy, fx = int(fill_centre[1]), int(fill_centre[0])
+        if (
+            0 <= fy < phase_mask.shape[0]
+            and 0 <= fx < phase_mask.shape[1]
+            and phase_mask[fy, fx] == 127
+        ):
+            phase_mask = skimage.morphology.flood_fill(
+                phase_mask,
+                (fy, fx),
+                255,
+            )
         # append a copy (channels index 5), pixels if equal 127 ie. other cells
-        phase_mask_othercells = 255*(phase_mask == 127)
+        phase_mask_othercells = (255 * (phase_mask == 127)).astype(numpy.uint8)
         # Remove other cells from phase_mask
         phase_mask[phase_mask < 255] = 0
 
@@ -177,10 +183,13 @@ class CellImage():
                     ymax + padding > channel.shape[0] or
                     xmax + padding > channel.shape[1]
                 ):
+                    pad_mode: Literal["constant", "median"] = (
+                        "constant" if "mask" in ch_name else "median"
+                    )
                     channel = numpy.pad(
                         channel,
                         ((padding, padding), (padding, padding)),
-                        mode="median"
+                        mode=pad_mode
                     )
                     offs = padding
                 # crop
@@ -206,13 +215,16 @@ class CellImage():
                     crop_centre[0] + half_width_inter > channel.shape[1] or
                     crop_centre[1] + half_width_inter > channel.shape[0]
                 ):
+                    pad_mode_sq: Literal["constant", "median"] = (
+                        "constant" if "mask" in ch_name else "median"
+                    )
                     channel = numpy.pad(
                         channel,
                         (
                             (half_width_inter, half_width_inter),
                             (half_width_inter, half_width_inter)
                         ),
-                        mode="median"
+                        mode=pad_mode_sq
                     )
                     offs = half_width_inter
                 # square crop
@@ -233,6 +245,10 @@ class CellImage():
                         -angle,
                         preserve_range=True
                     ).astype(channel_dtype)
+                    if "mask" in ch_name:
+                        channel = numpy.where(
+                            channel >= 128, 255, 0
+                        ).astype(numpy.uint8)
                     channel = _skimage_crop(
                         channel,
                         half_width_inter - width / 2,
