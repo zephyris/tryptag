@@ -176,6 +176,7 @@ class Cell:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
     ) -> CellImage:
         """Open and return the cropped ``CellImage`` for this cell."""
         from .images import CellImage
@@ -191,6 +192,7 @@ class Cell:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
         )
 
     def __str__(self):
@@ -291,6 +293,7 @@ class FieldCollection(Mapping):
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
     ) -> Iterator[RankedCell]:
@@ -307,6 +310,7 @@ class FieldCollection(Mapping):
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
         )
@@ -317,6 +321,7 @@ class FieldCollection(Mapping):
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
     ) -> CellImage:
@@ -326,6 +331,7 @@ class FieldCollection(Mapping):
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
         )
@@ -540,6 +546,7 @@ class CellLine:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
     ) -> Iterator[RankedCell]:
@@ -549,6 +556,7 @@ class CellLine:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
         )
@@ -559,6 +567,7 @@ class CellLine:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
     ) -> CellImage:
@@ -568,6 +577,7 @@ class CellLine:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
         )

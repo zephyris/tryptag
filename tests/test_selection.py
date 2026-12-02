@@ -635,3 +635,76 @@ def test_merged_doublets_demoted_for_2k2n_selection(
     assert ranked_2k2n[0].cell.index == 2
 
 
+def test_phase_background_bounds_gamma_and_max_blend(
+    synthetic_tryptag: TrypTag,
+) -> None:
+    from tryptag.images import (
+        COMPOSITE_PHASE_ATTENUATION,
+        PHASE_BG_LOWER_FACTOR,
+        PHASE_BG_UPPER_FACTOR,
+        _compose_rgb,
+    )
+
+    tt = synthetic_tryptag
+    rep = tt.representative_cell_image("Tb927.10.0001", "N")
+    assert rep.phase_gamma == pytest.approx(1.0)
+    assert rep.phase_mask is not None
+
+    # Background median maps to ((1.0 - lo) / (hi - lo)) * 255 = 127.5 in phase,
+    # and 127.5 * 0.60 = 76.5 in composite under "auto" contrast.
+    expected_ph_bg = (
+        (1.0 - PHASE_BG_LOWER_FACTOR)
+        / (PHASE_BG_UPPER_FACTOR - PHASE_BG_LOWER_FACTOR)
+    ) * 255.0
+    bg_mask = np.asarray(rep.phase_mask) == 0
+    ph_bg = float(np.median(rep.render_array("phase")[bg_mask]))
+    comp_bg = float(np.median(rep.render_array("composite")[bg_mask, 0]))
+    assert ph_bg == pytest.approx(expected_ph_bg, abs=3.0)
+    assert comp_bg == pytest.approx(
+        expected_ph_bg * COMPOSITE_PHASE_ATTENUATION, abs=4.0
+    )
+
+    # Explicit phase_gamma override brightens midtones for gamma < 1.0
+    ph_g06 = float(
+        np.median(rep.render_array("phase", phase_gamma=0.6)[bg_mask])
+    )
+    assert ph_g06 > ph_bg + 20.0
+
+    # phase_gamma passed through representative_cell_image / open_cell
+    rep_g = tt.representative_cell_image(
+        "Tb927.10.0001", "N", phase_gamma=0.75
+    )
+    assert rep_g.phase_gamma == pytest.approx(0.75)
+    opened_g = tt.open_cell(
+        tt.gene_list["Tb927.10.0001"].N, 1, 0, phase_gamma=0.75
+    )
+    assert opened_g.phase_gamma == pytest.approx(0.75)
+
+    # Validation rejects non-positive or non-finite phase_gamma
+    for bad_gamma in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            rep.render_array("phase", phase_gamma=bad_gamma)
+        with pytest.raises(ValueError):
+            tt.representative_cell_image(
+                "Tb927.10.0001", "N", phase_gamma=bad_gamma
+            )
+
+    # Colour-preserving max compositing preserves strictly linear fluorescence
+    ph_test = np.array([[200, 200, 200]], dtype=np.uint8)
+    mng_test = np.array([[0, 150, 220]], dtype=np.uint8)
+    dna_test = np.array([[0, 0, 0]], dtype=np.uint8)
+    rgb_auto = _compose_rgb(ph_test, mng_test, dna_test, "auto")
+    # Zero-fluorescence background equals 0.60 * phase (120) across R, G, B
+    assert rgb_auto[0, 0].tolist() == [120, 120, 120]
+    # Wherever mNG > 0.60 * phase, G equals mNG strictly linearly while suppressing R/B
+    assert int(rgb_auto[0, 1, 1]) == 150
+    assert int(rgb_auto[0, 2, 1]) == 220
+    assert int(rgb_auto[0, 2, 0]) < int(rgb_auto[0, 1, 0])
+
+    # Legacy additive clipping preserved under "minmax"
+    rgb_minmax = _compose_rgb(ph_test, mng_test, dna_test, "minmax")
+    assert rgb_minmax[0, 0].tolist() == [200, 200, 200]
+    assert rgb_minmax[0, 1].tolist() == [200, 255, 200]
+
+
+

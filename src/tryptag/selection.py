@@ -43,6 +43,7 @@ class RankedCell:
     default_height: int | None = None
     default_channels: ChannelSelection = "composite"
     default_contrast: ContrastMode = "auto"
+    default_phase_gamma: float | None = None
 
     def open(
         self,
@@ -50,6 +51,7 @@ class RankedCell:
         height: int | None = None,
         channels: ChannelSelection | None = None,
         contrast: ContrastMode | None = None,
+        phase_gamma: float | None = None,
         custom_field_image: FieldImage | None = None,
     ) -> CellImage:
         """Open and return the oriented :class:`~tryptag.CellImage` for this ranked cell."""
@@ -57,6 +59,9 @@ class RankedCell:
         eff_height = self.default_height if height is None else height
         eff_channels = self.default_channels if channels is None else channels
         eff_contrast = self.default_contrast if contrast is None else contrast
+        eff_gamma = (
+            self.default_phase_gamma if phase_gamma is None else phase_gamma
+        )
 
         return CellImage(
             self.cell,
@@ -67,6 +72,7 @@ class RankedCell:
             angle=self.angle,
             channels=eff_channels,
             contrast=eff_contrast,
+            phase_gamma=eff_gamma,
             custom_field_image=custom_field_image,
         )
 
@@ -740,6 +746,7 @@ def iter_representative_cells(
     height: int | None = None,
     channels: ChannelSelection = "composite",
     contrast: ContrastMode = "auto",
+    phase_gamma: float | None = None,
     kn_configuration: str | None = "auto",
     require_kn_match: bool = False,
 ) -> Iterator[RankedCell]:
@@ -751,6 +758,7 @@ def iter_representative_cells(
         ``round(width / 2)`` = ``162`` for ``width=323``).
     :param channels: Default display channel selection for :meth:`RankedCell.open`.
     :param contrast: Default contrast scaling mode for :meth:`RankedCell.open`.
+    :param phase_gamma: Optional default gamma exponent for :meth:`RankedCell.open`.
     :param kn_configuration: Desired K/N state (e.g. ``"1K1N"``, ``"2K1N"``, ``"2K2N"``),
         ``"auto"`` (default: ``"1K1N"``), or ``None`` to disable K/N preference.
     :param require_kn_match: If ``True`` and a K/N configuration is active, exclude
@@ -759,11 +767,14 @@ def iter_representative_cells(
         has no usable cells.
     """
     from .datasource import CellLineStatus, NoCellsFoundError
+    from .images import _validate_gamma
 
     if width <= 0:
         raise ValueError("`width` must be a positive integer.")
     if height is not None and height <= 0:
         raise ValueError("`height` must be a positive integer when specified.")
+    if phase_gamma is not None:
+        _validate_gamma(phase_gamma)
 
     norm_channels = _normalize_channels(channels)
     norm_contrast = _normalize_contrast(contrast)
@@ -971,6 +982,7 @@ def iter_representative_cells(
                 default_height=height,
                 default_channels=norm_channels,
                 default_contrast=norm_contrast,
+                default_phase_gamma=phase_gamma,
             )
         )
 

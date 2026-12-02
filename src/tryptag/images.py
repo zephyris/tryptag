@@ -25,6 +25,12 @@ ContrastMode = Literal["auto", "field", "minmax"]
 VALID_CHANNELS: tuple[str, ...] = ("composite", "phase", "mng", "dna")
 VALID_CONTRAST_MODES: tuple[str, ...] = ("auto", "field", "minmax")
 
+PHASE_BG_LOWER_FACTOR: float = 0.25  # bg_med - 75%
+PHASE_BG_UPPER_FACTOR: float = 1.75  # bg_med + 75%
+PHASE_GAMMA_DEFAULT: float = 1.0
+COMPOSITE_PHASE_ATTENUATION: float = 0.60
+COMPOSITE_PHASE_SUPPRESSION: float = 0.80
+
 
 def _normalize_channels(channels: str) -> ChannelSelection:
     norm = str(channels).strip().lower()
@@ -46,17 +52,106 @@ def _normalize_contrast(contrast: str) -> ContrastMode:
     return norm  # type: ignore[return-value]
 
 
+def _validate_gamma(gamma: float) -> float:
+    val = float(gamma)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"`phase_gamma` must be a finite positive number, got {gamma!r}."
+        )
+    return val
+
+
 def _scale_to_uint8(
     image: numpy.ndarray,
     cmin: float,
     cmax: float,
+    gamma: float = 1.0,
 ) -> numpy.ndarray:
-    """Scale ``image`` linearly from ``[cmin, cmax]`` to ``uint8`` ``[0, 255]``."""
+    """Scale ``image`` from ``[cmin, cmax]`` to ``uint8`` ``[0, 255]`` with optional gamma."""
     arr = numpy.asarray(image, dtype=numpy.float64)
     if arr.size == 0 or cmax <= cmin:
         return numpy.zeros(arr.shape, dtype=numpy.uint8)
-    scaled = 255.0 * ((arr - cmin) / (cmax - cmin))
-    return numpy.clip(numpy.round(scaled), 0, 255).astype(numpy.uint8)
+    norm = numpy.clip((arr - cmin) / (cmax - cmin), 0.0, 1.0)
+    if gamma != 1.0:
+        norm = norm**gamma
+    return numpy.clip(numpy.round(norm * 255.0), 0, 255).astype(numpy.uint8)
+
+
+def _scale_phase_channel(
+    phase: numpy.ndarray,
+    contrast: ContrastMode,
+    bg_med: float,
+    field_range: ContrastRange | None,
+    phase_gamma: float | None = None,
+) -> numpy.ndarray:
+    """Scale a phase-contrast plane using background-median bounds and optional gamma."""
+    arr = numpy.asarray(phase, dtype=numpy.float64)
+    if arr.size == 0:
+        return numpy.zeros(arr.shape, dtype=numpy.uint8)
+
+    if contrast == "minmax":
+        if phase_gamma is not None:
+            g = _validate_gamma(phase_gamma)
+            return _scale_to_uint8(arr, float(arr.min()), float(arr.max()), gamma=g)
+        return autocontrast(arr)
+
+    if contrast == "field" and field_range is not None:
+        g = _validate_gamma(phase_gamma) if phase_gamma is not None else 1.0
+        return _scale_to_uint8(
+            arr, field_range.minimum, field_range.maximum, gamma=g
+        )
+
+    eff_gamma = (
+        _validate_gamma(phase_gamma)
+        if phase_gamma is not None
+        else PHASE_GAMMA_DEFAULT
+    )
+    if bg_med <= 0.0:
+        return _scale_to_uint8(arr, float(arr.min()), float(arr.max()), gamma=eff_gamma)
+
+    lo = bg_med * PHASE_BG_LOWER_FACTOR
+    hi = bg_med * PHASE_BG_UPPER_FACTOR
+    return _scale_to_uint8(arr, lo, hi, gamma=eff_gamma)
+
+
+def _compose_rgb(
+    phase: numpy.ndarray,
+    mng: numpy.ndarray,
+    dna: numpy.ndarray,
+    contrast: ContrastMode,
+) -> numpy.ndarray:
+    """Blend scaled ``phase`` (grey), ``mng`` (green), and ``dna`` (magenta) into RGB ``uint8``.
+
+    Under ``"auto"`` and ``"field"`` contrast modes, uses a colour-preserving max
+    blend with strictly linear fluorescence: wherever ``mng`` or ``dna`` exceeds
+    the attenuated phase plane, its exact linear intensity is preserved without
+    bright-phase floor compression or hard clipping, while zero-fluorescence
+    background remains identical to phase contrast.
+    Under ``"minmax"``, preserves legacy additive clipping.
+    """
+    if contrast == "minmax":
+        output = numpy.empty((phase.shape[0], phase.shape[1], 3), dtype=numpy.uint16)
+        output[:, :, :] = phase[:, :, numpy.newaxis]
+        output[:, :, 1] += mng
+        output[:, :, [0, 2]] += dna[:, :, numpy.newaxis]
+        return numpy.clip(output, 0, 255).astype(numpy.uint8)
+
+    p_scale = COMPOSITE_PHASE_ATTENUATION if contrast == "auto" else 1.0
+    p = (phase.astype(numpy.float64) / 255.0) * p_scale
+    m = mng.astype(numpy.float64) / 255.0
+    d = dna.astype(numpy.float64) / 255.0
+
+    # Gently attenuate phase on opposing channels where fluorescence is strong so
+    # green/magenta remain saturated rather than washing out over bright phase regions.
+    s = COMPOSITE_PHASE_SUPPRESSION
+    p_rb = p * (1.0 - s * m)
+    p_g = p * (1.0 - s * d)
+
+    r = numpy.maximum(p_rb, d)
+    g = numpy.maximum(p_g, m)
+    b = numpy.maximum(p_rb, d)
+    rgb = numpy.stack((r, g, b), axis=-1)
+    return numpy.clip(numpy.round(rgb * 255.0), 0, 255).astype(numpy.uint8)
 
 
 def autocontrast(image: numpy.ndarray) -> numpy.ndarray:
@@ -171,6 +266,7 @@ class CellImage():
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
     ):
         """
         Initialise a CellImage object.
@@ -194,6 +290,8 @@ class CellImage():
             ``"mng"``, or ``"dna"``).
         :param contrast: Contrast scaling mode (``"auto"``, ``"field"``, or
             ``"minmax"``).
+        :param phase_gamma: Optional gamma exponent for the phase-contrast channel
+            (defaults to ``1.0``).
         """
         logger.debug(f"Creating cell image for {cell}.")
 
@@ -209,6 +307,14 @@ class CellImage():
         self.rotated = bool(rotated) if width > 0 else False
         self.channels: ChannelSelection = _normalize_channels(channels)
         self.contrast: ContrastMode = _normalize_contrast(contrast)
+        self._explicit_phase_gamma: float | None = (
+            _validate_gamma(phase_gamma) if phase_gamma is not None else None
+        )
+        self.phase_gamma: float = (
+            self._explicit_phase_gamma
+            if self._explicit_phase_gamma is not None
+            else PHASE_GAMMA_DEFAULT
+        )
 
         field_image = FieldImage.from_field(
             cell.field,
@@ -429,31 +535,29 @@ class CellImage():
         for channel_name, image in cell_channels.items():
             setattr(self, channel_name, image.view(Channel))
 
-    def _scale_phase(self, contrast: ContrastMode) -> numpy.ndarray:
+    def _scale_phase(
+        self,
+        contrast: ContrastMode,
+        phase_gamma: float | None = None,
+    ) -> numpy.ndarray:
         assert self.phase is not None
-        if contrast == "minmax":
-            return autocontrast(self.phase)
-        if contrast == "field" and self._phase_contrast is not None:
-            return _scale_to_uint8(
-                self.phase,
-                self._phase_contrast.minimum,
-                self._phase_contrast.maximum,
-            )
-        arr = numpy.asarray(self.phase, dtype=numpy.float64)
-        if arr.size == 0:
-            return numpy.zeros(arr.shape, dtype=numpy.uint8)
-        flat = arr.ravel()
-        if flat.size >= 10:
-            lo = float(numpy.partition(flat, 2)[2])
-            hi = float(numpy.partition(flat, flat.size - 3)[flat.size - 3])
+        bg_med = self._bg_stats.get(
+            "phase", (float(numpy.median(self.phase)), 0.0)
+        )[0]
+        eff_gamma: float | None
+        if phase_gamma is not None:
+            eff_gamma = _validate_gamma(phase_gamma)
+        elif contrast == "auto":
+            eff_gamma = self.phase_gamma
         else:
-            lo = float(flat.min())
-            hi = float(flat.max())
-        if self._phase_contrast is not None:
-            lo = min(lo, self._phase_contrast.minimum)
-        if hi <= lo:
-            return autocontrast(arr)
-        return _scale_to_uint8(arr, lo, hi)
+            eff_gamma = self._explicit_phase_gamma
+        return _scale_phase_channel(
+            self.phase,
+            contrast=contrast,
+            bg_med=bg_med,
+            field_range=self._phase_contrast,
+            phase_gamma=eff_gamma,
+        )
 
     def _scale_fluorescence(
         self,
@@ -519,44 +623,37 @@ class CellImage():
         self,
         channels: ChannelSelection | None = None,
         contrast: ContrastMode | None = None,
+        phase_gamma: float | None = None,
     ) -> numpy.ndarray:
         """Render the cell image to a ``uint8`` NumPy array (2D greyscale or 3D RGB)."""
         ch = _normalize_channels(channels) if channels is not None else self.channels
         cm = _normalize_contrast(contrast) if contrast is not None else self.contrast
 
         if ch == "phase":
-            return self._scale_phase(cm)
+            return self._scale_phase(cm, phase_gamma=phase_gamma)
         if ch == "mng":
             return self._scale_fluorescence("mng", cm)
         if ch == "dna":
             return self._scale_fluorescence("dna", cm)
 
-        # Composite: Phase (grey) + mNG (green) + DNA (magenta).
-        # Under "auto" contrast, attenuate phase slightly (0.75x) so additive
-        # fluorescence keeps headroom instead of clipping to white.
-        phase = self._scale_phase(cm)
-        if cm == "auto":
-            phase = numpy.round(phase.astype(numpy.float64) * 0.75).astype(numpy.uint8)
+        phase = self._scale_phase(cm, phase_gamma=phase_gamma)
         mng = self._scale_fluorescence("mng", cm)
         dna = self._scale_fluorescence("dna", cm)
-
-        output = numpy.empty(
-            (phase.shape[0], phase.shape[1], 3),
-            dtype=numpy.uint16,
-        )
-        output[:, :, :] = phase[:, :, numpy.newaxis]
-        output[:, :, 1] += mng
-        output[:, :, [0, 2]] += dna[:, :, numpy.newaxis]
-        return numpy.clip(output, 0, 255).astype(numpy.uint8)
+        return _compose_rgb(phase, mng, dna, cm)
 
     def to_pil(
         self,
         channels: ChannelSelection | None = None,
         contrast: ContrastMode | None = None,
+        phase_gamma: float | None = None,
     ) -> Image.Image:
         """Render this ``CellImage`` as a ``PIL.Image.Image`` (greyscale ``'L'`` or ``'RGB'``)."""
         arr = numpy.ascontiguousarray(
-            self.render_array(channels=channels, contrast=contrast),
+            self.render_array(
+                channels=channels,
+                contrast=contrast,
+                phase_gamma=phase_gamma,
+            ),
             dtype=numpy.uint8,
         )
         return Image.fromarray(arr)
@@ -568,11 +665,16 @@ class CellImage():
         format: str | None = None,
         channels: ChannelSelection | None = None,
         contrast: ContrastMode | None = None,
+        phase_gamma: float | None = None,
         **save_kwargs: Any,
     ) -> pathlib.Path:
         """Save this ``CellImage`` to ``path`` via Pillow in any supported format (PNG, TIFF, etc.)."""
         out_path = pathlib.Path(path)
-        img = self.to_pil(channels=channels, contrast=contrast)
+        img = self.to_pil(
+            channels=channels,
+            contrast=contrast,
+            phase_gamma=phase_gamma,
+        )
         img.save(out_path, format=format, **save_kwargs)
         return out_path
 
