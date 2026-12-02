@@ -293,6 +293,7 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
     ) -> CellImage:
         """
         Opens a cell from a `gene_id`, `terminus`, `field_index` and
@@ -322,6 +323,8 @@ class TrypTag:
             `"mng"`, or `"dna"`).
         :param contrast: Contrast scaling mode (`"auto"`, `"field"`, or
             `"minmax"`).
+        :param phase_gamma: Optional gamma exponent for the phase-contrast
+            channel (defaults to `1.0`).
         :return: CellImage object, containing the image channels as attributes
             `phase`, `mng`, `dna`, and the thresholds `phase_mask`, `dna_mask`
             and `phase_mask_othercells`.
@@ -345,6 +348,7 @@ class TrypTag:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
         )
 
     def _resolve_cell_line(
@@ -376,8 +380,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]: ...
 
     @overload
@@ -389,8 +395,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]: ...
 
     def iter_representative_cells(
@@ -401,8 +409,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]:
         """Yield scored :class:`~tryptag.RankedCell` candidates for a cell line.
 
@@ -414,8 +424,10 @@ class TrypTag:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     @overload
@@ -427,8 +439,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage: ...
 
     @overload
@@ -440,8 +454,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage: ...
 
     def representative_cell_image(
@@ -452,8 +468,10 @@ class TrypTag:
         height: int | None = None,
         channels: ChannelSelection = "composite",
         contrast: ContrastMode = "auto",
+        phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage:
         """Select and return a representative, canonically oriented :class:`~tryptag.CellImage`.
 
@@ -468,8 +486,10 @@ class TrypTag:
             height=height,
             channels=channels,
             contrast=contrast,
+            phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     def open_cell_custom(self, *args, **kwargs):

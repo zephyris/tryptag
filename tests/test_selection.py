@@ -18,7 +18,7 @@ from tryptag import (
     TrypTag,
 )
 from tryptag.cache import Cache, FileTypes
-from tryptag.datasource import DataSource
+from tryptag.datasource import DataSource, Field
 from tryptag.images import FieldImage
 
 
@@ -633,5 +633,190 @@ def test_merged_doublets_demoted_for_2k2n_selection(
     assert by_idx[2].metrics["skeleton_branches"] == 0
     assert by_idx[2].metrics["is_single_cell"] is True
     assert ranked_2k2n[0].cell.index == 2
+
+
+def test_phase_background_bounds_gamma_and_max_blend(
+    synthetic_tryptag: TrypTag,
+) -> None:
+    from tryptag.images import (
+        COMPOSITE_PHASE_ATTENUATION,
+        PHASE_BG_LOWER_FACTOR,
+        PHASE_BG_UPPER_FACTOR,
+        _compose_rgb,
+    )
+
+    tt = synthetic_tryptag
+    rep = tt.representative_cell_image("Tb927.10.0001", "N")
+    assert rep.phase_gamma == pytest.approx(1.0)
+    assert rep.phase_mask is not None
+
+    # Background median maps to ((1.0 - lo) / (hi - lo)) * 255 = 127.5 in phase,
+    # and 127.5 * 0.60 = 76.5 in composite under "auto" contrast.
+    expected_ph_bg = (
+        (1.0 - PHASE_BG_LOWER_FACTOR)
+        / (PHASE_BG_UPPER_FACTOR - PHASE_BG_LOWER_FACTOR)
+    ) * 255.0
+    bg_mask = np.asarray(rep.phase_mask) == 0
+    ph_bg = float(np.median(rep.render_array("phase")[bg_mask]))
+    comp_bg = float(np.median(rep.render_array("composite")[bg_mask, 0]))
+    assert ph_bg == pytest.approx(expected_ph_bg, abs=3.0)
+    assert comp_bg == pytest.approx(
+        expected_ph_bg * COMPOSITE_PHASE_ATTENUATION, abs=4.0
+    )
+
+    # Explicit phase_gamma override brightens midtones for gamma < 1.0
+    ph_g06 = float(
+        np.median(rep.render_array("phase", phase_gamma=0.6)[bg_mask])
+    )
+    assert ph_g06 > ph_bg + 20.0
+
+    # phase_gamma passed through representative_cell_image / open_cell
+    rep_g = tt.representative_cell_image(
+        "Tb927.10.0001", "N", phase_gamma=0.75
+    )
+    assert rep_g.phase_gamma == pytest.approx(0.75)
+    opened_g = tt.open_cell(
+        tt.gene_list["Tb927.10.0001"].N, 1, 0, phase_gamma=0.75
+    )
+    assert opened_g.phase_gamma == pytest.approx(0.75)
+
+    # Validation rejects non-positive or non-finite phase_gamma
+    for bad_gamma in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            rep.render_array("phase", phase_gamma=bad_gamma)
+        with pytest.raises(ValueError):
+            tt.representative_cell_image(
+                "Tb927.10.0001", "N", phase_gamma=bad_gamma
+            )
+
+    # Colour-preserving max compositing preserves strictly linear fluorescence
+    ph_test = np.array([[200, 200, 200]], dtype=np.uint8)
+    mng_test = np.array([[0, 150, 220]], dtype=np.uint8)
+    dna_test = np.array([[0, 0, 0]], dtype=np.uint8)
+    rgb_auto = _compose_rgb(ph_test, mng_test, dna_test, "auto")
+    # Zero-fluorescence background equals 0.60 * phase (120) across R, G, B
+    assert rgb_auto[0, 0].tolist() == [120, 120, 120]
+    # Wherever mNG > 0.60 * phase, G equals mNG strictly linearly while suppressing R/B
+    assert int(rgb_auto[0, 1, 1]) == 150
+    assert int(rgb_auto[0, 2, 1]) == 220
+    assert int(rgb_auto[0, 2, 0]) < int(rgb_auto[0, 1, 0])
+
+    # Legacy additive clipping preserved under "minmax"
+    rgb_minmax = _compose_rgb(ph_test, mng_test, dna_test, "minmax")
+    assert rgb_minmax[0, 0].tolist() == [200, 200, 200]
+    assert rgb_minmax[0, 1].tolist() == [200, 255, 200]
+
+
+def test_representative_cell_sqlite_cache(
+    synthetic_tryptag: TrypTag,
+) -> None:
+    from unittest import mock
+
+    from tryptag.selection import REPRESENTATIVE_CELL_HEURISTIC_VERSION
+
+    tt = synthetic_tryptag
+    cache = tt.datasource.cache
+    db_path = cache.root / "_representative_cells.sqlite"
+
+    # Lazy DB creation: DB does not exist before selection is called
+    assert not db_path.exists()
+    assert cache.clear_representative_cells() == 0
+    assert not db_path.exists()
+
+    # Cold run populates cache for gene 1 (2 fields) and gene 3 (empty mask -> [])
+    cold_ranked = list(tt.iter_representative_cells("Tb927.10.0001", "N"))
+    assert db_path.is_file()
+    with pytest.raises(NoCellsFoundError):
+        tt.representative_cell_image("Tb927.10.0003", "N")
+
+    # Warm TrypTag instance sharing the same cache directory
+    FieldImage._CACHE.clear()
+    tt_warm = TrypTag(datasource=LocalTestDataSource(Cache(cache.root)))
+    loaded_fields: list[int] = []
+    orig_from_field = FieldImage.from_field
+
+    def _spy_from_field(
+        field: Field, custom_field_image: FieldImage | None = None
+    ) -> FieldImage:
+        loaded_fields.append(field.index)
+        return orig_from_field(field, custom_field_image=custom_field_image)
+
+    with mock.patch.object(FieldImage, "from_field", side_effect=_spy_from_field):
+        # 1. Cache hit: iter_representative_cells reads 0 TIFFs & matches cold ranking
+        warm_ranked = list(
+            tt_warm.iter_representative_cells("Tb927.10.0001", "N")
+        )
+        assert loaded_fields == []
+        assert [
+            (rc.cell.field.index, rc.cell.index) for rc in warm_ranked
+        ] == [(rc.cell.field.index, rc.cell.index) for rc in cold_ranked]
+        assert warm_ranked[0].score == pytest.approx(
+            cold_ranked[0].score, abs=1e-6
+        )
+
+        # 2. Re-ranking with different kn_configuration is also a 0-TIFF cache hit
+        warm_2k1n = list(
+            tt_warm.iter_representative_cells(
+                "Tb927.10.0001",
+                "N",
+                kn_configuration="2K1N",
+                require_kn_match=True,
+            )
+        )
+        assert loaded_fields == []
+        assert [(rc.cell.field.index, rc.cell.index) for rc in warm_2k1n] == [
+            (0, 5)
+        ]
+
+        # 3. Empty-mask cell line was cached as [] and immediately raises with 0 TIFF reads
+        with pytest.raises(NoCellsFoundError):
+            tt_warm.representative_cell_image("Tb927.10.0003", "N")
+        assert loaded_fields == []
+
+        # 4. Materializing winning CellImage opens ONLY the winning field (field 1, not 0)
+        warm_img = tt_warm.representative_cell_image("Tb927.10.0001", "N")
+        assert warm_img.cell.field.index == 1
+        assert warm_img.cell.index == 0
+        assert loaded_fields == [1]
+
+        # 5. use_cache=False forces re-scanning both fields
+        loaded_fields.clear()
+        _ = list(
+            tt_warm.iter_representative_cells(
+                "Tb927.10.0001", "N", use_cache=False
+            )
+        )
+        assert sorted(loaded_fields) == [0, 1]
+
+        # 6. Heuristic version mismatch invalidates cached entry automatically
+        loaded_fields.clear()
+        warm_cache = tt_warm.datasource.cache
+        warm_cache.set_representative_cells(
+            "Tb927.10.0001",
+            "N",
+            323,
+            162,
+            heuristic_version=REPRESENTATIVE_CELL_HEURISTIC_VERSION - 1,
+            records=[],
+        )
+        refreshed = list(
+            tt_warm.iter_representative_cells("Tb927.10.0001", "N")
+        )
+        assert sorted(loaded_fields) == [0, 1]
+        assert len(refreshed) == 8
+
+        # 7. clear_representative_cells removes single cell line or all entries
+        removed_one = warm_cache.clear_representative_cells(
+            gene_id="Tb927.10.0001", terminus="n"
+        )
+        assert removed_one == 1
+        loaded_fields.clear()
+        _ = list(tt_warm.iter_representative_cells("Tb927.10.0001", "N"))
+        assert sorted(loaded_fields) == [0, 1]
+
+        removed_all = warm_cache.clear_representative_cells()
+        assert removed_all >= 2
+        assert warm_cache.clear_representative_cells() == 0
+
 
 

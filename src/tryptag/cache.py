@@ -1,11 +1,17 @@
 from __future__ import annotations
+import contextlib
+import json
 import logging
+import os
 import pathlib
 import shutil
+import sqlite3
 import sys
 import tempfile
-from typing import Callable, TYPE_CHECKING
+import time
+from typing import Any, Callable, TYPE_CHECKING
 import zipfile
+import zlib
 
 from filelock import FileLock
 from tqdm import tqdm
@@ -55,17 +61,53 @@ class IncompatibleCacheError(Exception):
 class Cache:
     """Local filesystem cache object. This handles low-level loading of files
     and management of the cache directory."""
-    def __init__(self, cache_directory: str):
+    def __init__(self, cache_directory: str | os.PathLike[str]):
         """
         Initialise the cache object.
 
-        :param cache_directory: str, path to the local cache. This will be
-            created if it does not exist. Insufficient permissions will lead
-            to an error.
+        :param cache_directory: str or PathLike, path to the local cache. This
+            will be created if it does not exist. Insufficient permissions will
+            lead to an error.
         """
         self.root: pathlib.Path = pathlib.Path(cache_directory)
         if not self.root.exists():
             self.root.mkdir(parents=True)
+        self._rep_cells_db_path: pathlib.Path = (
+            self.root / "_representative_cells.sqlite"
+        )
+        self._rep_cells_db_ready: bool = False
+
+    @contextlib.contextmanager
+    def _connect_rep_cells_db(self):
+        conn = sqlite3.connect(str(self._rep_cells_db_path), timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _ensure_rep_cells_db(self) -> None:
+        if self._rep_cells_db_ready and self._rep_cells_db_path.is_file():
+            return
+        with self.lock_file_name("_rep_cells_db_init"):
+            with self._connect_rep_cells_db() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS representative_cells (
+                        gene_id TEXT NOT NULL,
+                        terminus TEXT NOT NULL,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        heuristic_version INTEGER NOT NULL,
+                        payload BLOB NOT NULL,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (gene_id, terminus, width, height)
+                    )
+                    """
+                )
+        self._rep_cells_db_ready = True
 
     def verify_cache_datasource(self, datasource: DataSource):
         stamp = str(type(datasource).__name__)
@@ -245,11 +287,122 @@ class Cache:
 
         return [p.relative_to(self.root) for p in self.root.glob(pattern)]
 
+    def get_representative_cells(
+        self,
+        gene_id: str,
+        terminus: str,
+        width: int,
+        height: int,
+        heuristic_version: int,
+    ) -> list[dict[str, Any]] | None:
+        """Return cached per-cell selection feature records, or ``None`` on miss/version mismatch."""
+        if not self._rep_cells_db_path.is_file():
+            return None
+        self._ensure_rep_cells_db()
+        norm_terminus = terminus.strip().upper()
+        with self._connect_rep_cells_db() as conn:
+            row = conn.execute(
+                """
+                SELECT heuristic_version, payload
+                FROM representative_cells
+                WHERE gene_id = ?
+                  AND terminus = ?
+                  AND width = ?
+                  AND height = ?
+                """,
+                (gene_id, norm_terminus, int(width), int(height)),
+            ).fetchone()
+        if row is None:
+            return None
+        stored_version, payload = row
+        if int(stored_version) != int(heuristic_version):
+            return None
+        try:
+            raw = zlib.decompress(payload).decode("utf-8")
+            parsed = json.loads(raw)
+        except Exception as exc:
+            logger.warning(
+                f"Ignoring corrupt representative_cells cache entry for "
+                f"{gene_id}/{norm_terminus}: {exc}"
+            )
+            return None
+        if not isinstance(parsed, list):
+            return None
+        return parsed
+
+    def set_representative_cells(
+        self,
+        gene_id: str,
+        terminus: str,
+        width: int,
+        height: int,
+        heuristic_version: int,
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Store compressed per-cell selection feature records in the SQLite cache."""
+        self._ensure_rep_cells_db()
+        norm_terminus = terminus.strip().upper()
+        blob = zlib.compress(
+            json.dumps(records, separators=(",", ":")).encode("utf-8"),
+            level=6,
+        )
+        now = time.time()
+        with self._connect_rep_cells_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO representative_cells (
+                    gene_id, terminus, width, height,
+                    heuristic_version, payload, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(gene_id, terminus, width, height) DO UPDATE SET
+                    heuristic_version = excluded.heuristic_version,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    gene_id,
+                    norm_terminus,
+                    int(width),
+                    int(height),
+                    int(heuristic_version),
+                    blob,
+                    now,
+                ),
+            )
+
+    def clear_representative_cells(
+        self,
+        gene_id: str | None = None,
+        terminus: str | None = None,
+    ) -> int:
+        """Delete cached representative-cell metadata entries and return the number of rows removed."""
+        if not self._rep_cells_db_path.is_file():
+            return 0
+        self._ensure_rep_cells_db()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if gene_id is not None:
+            clauses.append("gene_id = ?")
+            params.append(gene_id)
+        if terminus is not None:
+            clauses.append("terminus = ?")
+            params.append(terminus.strip().upper())
+
+        sql = "DELETE FROM representative_cells"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+
+        with self._connect_rep_cells_db() as conn:
+            cursor = conn.execute(sql, params)
+            return int(cursor.rowcount)
+
     def delete(self):
         """
         Delete the cache. This is non-reversible.
         """
         shutil.rmtree(self.root)
+        self._rep_cells_db_ready = False
 
     def __hash__(self):
         return hash(("Cache", self.root))
