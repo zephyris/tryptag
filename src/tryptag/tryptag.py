@@ -383,6 +383,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]: ...
 
     @overload
@@ -397,6 +398,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]: ...
 
     def iter_representative_cells(
@@ -410,6 +412,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]:
         """Yield scored :class:`~tryptag.RankedCell` candidates for a cell line.
 
@@ -424,6 +427,7 @@ class TrypTag:
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     @overload
@@ -438,6 +442,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage: ...
 
     @overload
@@ -452,6 +457,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage: ...
 
     def representative_cell_image(
@@ -465,6 +471,7 @@ class TrypTag:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage:
         """Select and return a representative, canonically oriented :class:`~tryptag.CellImage`.
 
@@ -482,6 +489,7 @@ class TrypTag:
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     def open_cell_custom(self, *args, **kwargs):

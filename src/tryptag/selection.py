@@ -25,6 +25,42 @@ from .images import (
 if TYPE_CHECKING:
     from .datasource import Cell, CellLine, Field, FieldCollection
 
+REPRESENTATIVE_CELL_HEURISTIC_VERSION: int = 1
+
+_CACHED_SCALAR_FIELDS: tuple[str, ...] = (
+    "angle",
+    "area",
+    "solidity",
+    "kn_configuration",
+    "kn_source",
+    "count_k",
+    "count_n",
+    "polarity_resolved",
+    "kn_axis_alignment",
+    "k_brighter_than_n",
+    "edge_clearance",
+    "touches_border",
+    "inside_image",
+    "shares_component",
+    "body_count",
+    "dna_body_count",
+    "skeleton_termini",
+    "skeleton_branches",
+    "is_single_cell",
+    "crop_other_fraction",
+    "crop_other_pixels",
+    "ext_dna_pixels",
+    "ext_dna_ratio",
+    "isolated_in_image",
+    "min_neighbour_dist",
+    "touches_neighbour",
+    "mng_peak_snr",
+    "mng_mean_snr",
+    "mng_snr",
+    "dna_peak_snr",
+    "sharpness",
+)
+
 
 @dataclass(frozen=True)
 class RankedCell:
@@ -740,6 +776,51 @@ def _evaluate_field_candidates(
     return raw_records
 
 
+def _serialize_candidate_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Convert an internal candidate feature record into a JSON-serialisable dictionary."""
+    cell: Cell = rec["cell"]
+    payload: dict[str, Any] = {
+        "field_index": int(cell.field.index),
+        "cell_index": int(cell.index),
+        "crop_centre": [
+            float(rec["crop_centre"][0]),
+            float(rec["crop_centre"][1]),
+        ],
+    }
+    for key in _CACHED_SCALAR_FIELDS:
+        payload[key] = rec[key]
+    return payload
+
+
+def _deserialize_candidate_records(
+    cached_records: list[dict[str, Any]],
+    fields: FieldCollection,
+) -> list[dict[str, Any]] | None:
+    """Reconstruct internal candidate records from cached JSON dicts, or ``None`` if incompatible."""
+    restored: list[dict[str, Any]] = []
+    try:
+        for item in cached_records:
+            field_idx = int(item["field_index"])
+            cell_idx = int(item["cell_index"])
+            if field_idx not in fields:
+                return None
+            field = fields[field_idx]
+            if cell_idx not in field.cells:
+                return None
+            cell = field.cells[cell_idx]
+            cc_raw = item["crop_centre"]
+            rec: dict[str, Any] = {
+                "cell": cell,
+                "crop_centre": (float(cc_raw[0]), float(cc_raw[1])),
+            }
+            for key in _CACHED_SCALAR_FIELDS:
+                rec[key] = item[key]
+            restored.append(rec)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    return restored
+
+
 def iter_representative_cells(
     fields: FieldCollection,
     width: int = 323,
@@ -749,8 +830,13 @@ def iter_representative_cells(
     phase_gamma: float | None = None,
     kn_configuration: str | None = "auto",
     require_kn_match: bool = False,
+    use_cache: bool = True,
 ) -> Iterator[RankedCell]:
     """Score and yield :class:`RankedCell` candidates across ``fields`` from best to worst.
+
+    Per-cell selection features are cached in a SQLite database inside the local
+    cache directory by default (``use_cache=True``) so subsequent calls avoid
+    re-scanning TIFF images.
 
     :param fields: :class:`~tryptag.datasource.FieldCollection` to scan.
     :param width: Target crop width in pixels (default ``323``).
@@ -763,6 +849,8 @@ def iter_representative_cells(
         ``"auto"`` (default: ``"1K1N"``), or ``None`` to disable K/N preference.
     :param require_kn_match: If ``True`` and a K/N configuration is active, exclude
         cells that do not match it (raising :class:`NoCellsFoundError` if none match).
+    :param use_cache: If ``True`` (default), read/write per-cell feature records in
+        the on-disk SQLite selection cache.
     :raises NoCellsFoundError: If the cell line was not generated, has no fields, or
         has no usable cells.
     """
@@ -813,15 +901,79 @@ def iter_representative_cells(
     else:
         target_kn = kn_configuration.strip().upper()
 
-    all_records: list[dict[str, Any]] = []
-    for field in fields.values():
-        all_records.extend(
-            _evaluate_field_candidates(
-                field=field,
-                width=width,
-                height=eff_height,
-            )
+    can_cache = (
+        use_cache
+        and cell_line is not None
+        and cell_line.initialised
+        and len(fields) == len(cell_line.fields)
+    )
+    all_records: list[dict[str, Any]] | None = None
+
+    if can_cache:
+        assert cell_line is not None
+        cache = cell_line.datasource.cache
+        cached_raw = cache.get_representative_cells(
+            gene_id=cell_line.gene_id,
+            terminus=cell_line.terminus,
+            width=width,
+            height=eff_height,
+            heuristic_version=REPRESENTATIVE_CELL_HEURISTIC_VERSION,
         )
+        if cached_raw is not None:
+            all_records = _deserialize_candidate_records(cached_raw, fields)
+
+    if all_records is None:
+        if can_cache:
+            assert cell_line is not None
+            cache = cell_line.datasource.cache
+            safe_gene = cell_line.gene_id.replace("/", "_")
+            lock_key = (
+                f"_repcell_{safe_gene}_{cell_line.terminus}_"
+                f"{width}_{eff_height}"
+            )
+            with cache.lock_file_name(lock_key):
+                cached_raw = cache.get_representative_cells(
+                    gene_id=cell_line.gene_id,
+                    terminus=cell_line.terminus,
+                    width=width,
+                    height=eff_height,
+                    heuristic_version=REPRESENTATIVE_CELL_HEURISTIC_VERSION,
+                )
+                if cached_raw is not None:
+                    all_records = _deserialize_candidate_records(
+                        cached_raw, fields
+                    )
+                if all_records is None:
+                    computed: list[dict[str, Any]] = []
+                    for field in fields.values():
+                        computed.extend(
+                            _evaluate_field_candidates(
+                                field=field,
+                                width=width,
+                                height=eff_height,
+                            )
+                        )
+                    cache.set_representative_cells(
+                        gene_id=cell_line.gene_id,
+                        terminus=cell_line.terminus,
+                        width=width,
+                        height=eff_height,
+                        heuristic_version=REPRESENTATIVE_CELL_HEURISTIC_VERSION,
+                        records=[
+                            _serialize_candidate_record(r) for r in computed
+                        ],
+                    )
+                    all_records = computed
+        else:
+            all_records = []
+            for field in fields.values():
+                all_records.extend(
+                    _evaluate_field_candidates(
+                        field=field,
+                        width=width,
+                        height=eff_height,
+                    )
+                )
 
     if not all_records:
         raise NoCellsFoundError(

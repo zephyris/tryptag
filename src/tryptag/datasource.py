@@ -296,6 +296,7 @@ class FieldCollection(Mapping):
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]:
         """Scan all fields and yield scored :class:`~tryptag.RankedCell` candidates best-first.
 
@@ -313,6 +314,7 @@ class FieldCollection(Mapping):
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     def representative_cell_image(
@@ -324,6 +326,7 @@ class FieldCollection(Mapping):
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage:
         """Select the top representative cell across all fields and return its oriented ``CellImage``."""
         ranked_iter = self.iter_representative_cells(
@@ -334,6 +337,7 @@ class FieldCollection(Mapping):
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
         best = next(ranked_iter)
         return best.open()
@@ -549,6 +553,7 @@ class CellLine:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> Iterator[RankedCell]:
         """Scan all fields for this cell line and yield scored :class:`~tryptag.RankedCell` candidates."""
         return self.fields.iter_representative_cells(
@@ -559,6 +564,7 @@ class CellLine:
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     def representative_cell_image(
@@ -570,6 +576,7 @@ class CellLine:
         phase_gamma: float | None = None,
         kn_configuration: str | None = "auto",
         require_kn_match: bool = False,
+        use_cache: bool = True,
     ) -> CellImage:
         """Select a representative example cell across all fields and return its oriented ``CellImage``."""
         return self.fields.representative_cell_image(
@@ -580,6 +587,7 @@ class CellLine:
             phase_gamma=phase_gamma,
             kn_configuration=kn_configuration,
             require_kn_match=require_kn_match,
+            use_cache=use_cache,
         )
 
     def __getitem__(self, key):
