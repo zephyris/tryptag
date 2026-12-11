@@ -236,16 +236,16 @@ class TrypTag:
 
     def gene_id_search(
             self,
-            gene_id_list: list,
+            gene_id_list: list[str],
             life_stage: str | None = None
-    ) -> list:
+    ) -> WorkList:
         """
         Use a list of gene ids to build a worklist of all tagged termini for
         that gene.
 
         :param gene_id_list: List of strings which are gene IDs to search for.
         """
-        self.worklist_all().gene_id_search(gene_id_list)
+        return self.worklist_all().gene_id_search(gene_id_list)
 
     def open_field(
             self,
