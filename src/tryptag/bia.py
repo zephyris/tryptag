@@ -8,6 +8,7 @@ import os
 import pathlib
 import random
 import tempfile
+import threading
 import time
 from typing import Literal
 
@@ -19,7 +20,7 @@ from tryptag.datasource import DataSource
 
 logger = logging.getLogger("tryptag.bia")
 
-BIA_API_ROOT = "https://ftp.ebi.ac.uk/biostudies/fire/S-BIAD/"
+BIA_API_ROOT = "https://ftp.ebi.ac.uk/biostudies/fire/S-BIAD"
 DOWNLOAD_MAX_TRIES = 5
 DOWNLOAD_TIMEOUT: tuple[float, float] = (30.0, 60.0)
 DOWNLOAD_BLOCK_SIZE = 65536
@@ -88,16 +89,19 @@ class BiaFile:
     def download(
         self,
         outfile: io.BufferedIOBase,
+        session: requests.Session | None = None,
     ):
         """
         Download the file from BIA and write to the given file object.
 
         :param outfile: file-like, file object the downloaded file should be
             written to.
+        :param session: optional `requests.Session` to reuse HTTP connections.
         """
 
         logger.debug(f"Downloading {self.path} from URL {self.url}.")
-        with requests.get(
+        http_get = session.get if session is not None else requests.get
+        with http_get(
             self.url,
             stream=True,
             headers={
@@ -181,21 +185,42 @@ class BioimageArchive(DataSource):
     ):
         super().__init__(cache)
         self.accession = accession
+        self._local = threading.local()
         try:
             self._get_file_index()
         except FileNotCachedError:
             raise BIANotAvailableError()
         self.__post_init__()
 
+    def _get_session(self) -> requests.Session:
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        session: requests.Session | None = getattr(local, "session", None)
+        if session is None:
+            session = requests.Session()
+            local.session = session
+        return session
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_local", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._local = threading.local()
+
     @property
     def _url_root(self):
         return (
             f"{BIA_API_ROOT}/{self.accession.replace('S-BIAD1', '')}"
-            f"/{self.accession}/Files/"
+            f"/{self.accession}/Files"
         )
 
     def _file_url(self, path: str):
-        return f"{self._url_root}/{path}"
+        return f"{self._url_root}/{path.lstrip('/')}"
 
     def fetch_root_file(self, filename: str):
         logger.debug(f"Fetching root file {filename}.")
@@ -212,7 +237,7 @@ class BioimageArchive(DataSource):
                     delete=False,
                 ) as tmpfile:
                     tmp_path = pathlib.Path(tmpfile.name)
-                    biafile.download(tmpfile)
+                    biafile.download(tmpfile, session=self._get_session())
                     tmpfile.flush()
                 os.replace(tmp_path, filepath)
                 tmp_path = None
